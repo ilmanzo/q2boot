@@ -152,7 +152,6 @@ func TestSupportedArchitectures(t *testing.T) {
 	}
 }
 
-
 // TestArchSpecs verifies each registered arch produces the expected static
 // machine args. The dynamic bits (disk/net args with embedded DiskPath/CPU)
 // are exercised by TestBuildArgs via the mock.

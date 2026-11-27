@@ -36,4 +36,3 @@ func (m *MockVM) Validate() error {
 	}
 	return m.BaseVM.Validate()
 }
-

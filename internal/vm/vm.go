@@ -36,7 +36,7 @@ const (
 	MonitorProtocol    = "telnet"
 	AudioDeviceID      = "snd0"
 	AudioDeviceType    = "none"
-	SnapshotArgument = "-snapshot"
+	SnapshotArgument   = "-snapshot"
 )
 
 type VM interface {

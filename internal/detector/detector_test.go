@@ -28,4 +28,3 @@ func TestDetectArchitectureEmptyPath(t *testing.T) {
 		t.Fatal("expected error for empty path")
 	}
 }
-
