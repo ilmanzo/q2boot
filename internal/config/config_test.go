@@ -166,7 +166,31 @@ func TestValidate(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "valid SSHBind - IPv6",
+			name: "valid SSHBind - 127.0.0.1",
+			config: &VMConfig{
+				Arch:     "x86_64",
+				CPU:      2,
+				RAMGb:    4,
+				SSHBind:  "127.0.0.1",
+				SSHPort:  2222,
+				DiskPath: tempFile,
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid SSHBind - 0.0.0.0",
+			config: &VMConfig{
+				Arch:     "x86_64",
+				CPU:      2,
+				RAMGb:    4,
+				SSHBind:  "0.0.0.0",
+				SSHPort:  2222,
+				DiskPath: tempFile,
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid SSHBind - IPv6",
 			config: &VMConfig{
 				Arch:     "x86_64",
 				CPU:      2,
@@ -175,7 +199,7 @@ func TestValidate(t *testing.T) {
 				SSHPort:  2222,
 				DiskPath: tempFile,
 			},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			name: "invalid SSH port - too low",
@@ -272,9 +296,22 @@ func TestValidate(t *testing.T) {
 		SSHPort:  2222,
 		DiskPath: tempFile,
 	}
-	expectedErr := `ssh bind address "not-an-ip" is not a valid IP`
+	expectedErr := `ssh bind address "not-an-ip" must be an IPv4 address`
 	if err := invalidBindCfg.Validate(); err == nil || err.Error() != expectedErr {
 		t.Errorf("Validate() error = %v, want %q", err, expectedErr)
+	}
+
+	ipv6BindCfg := &VMConfig{
+		Arch:     "x86_64",
+		CPU:      2,
+		RAMGb:    4,
+		SSHBind:  "::1",
+		SSHPort:  2222,
+		DiskPath: tempFile,
+	}
+	expectedIPv6Err := `ssh bind address "::1" must be an IPv4 address`
+	if err := ipv6BindCfg.Validate(); err == nil || err.Error() != expectedIPv6Err {
+		t.Errorf("Validate() error = %v, want %q", err, expectedIPv6Err)
 	}
 }
 

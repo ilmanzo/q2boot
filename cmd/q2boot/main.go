@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -107,6 +108,57 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
+func backupConfig(path string) (err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	bakPath := path + ".bak"
+	if fi, statErr := os.Stat(bakPath); statErr == nil && fi.IsDir() {
+		return fmt.Errorf("%s is a directory", bakPath)
+	}
+	f, err := os.OpenFile(bakPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		bakPath = path + ".bak." + time.Now().Format("20060102T150405")
+		f, err = os.OpenFile(bakPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	_, err = f.Write(data)
+	return err
+}
+
+func persistConfig(path string, state configState, fileCfg *config.VMConfig, dryRun bool) {
+	if dryRun {
+		return
+	}
+	switch state {
+	case configStateMissing:
+		dir := filepath.Dir(path)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			fmt.Fprintf(os.Stderr, "Error creating config directory %s: %v\n", dir, err)
+		} else if err := config.Save(path, fileCfg); err != nil {
+			fmt.Fprintf(os.Stderr, "Error creating config file %s: %v\n", path, err)
+		} else {
+			fmt.Fprintf(os.Stderr, "Created default config at %s\n", path)
+		}
+	case configStateMigrated:
+		if err := backupConfig(path); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: cannot back up %s: %v; leaving config file untouched\n", path, err)
+			return
+		}
+		if err := config.Save(path, fileCfg); err != nil {
+			fmt.Fprintf(os.Stderr, "Error saving config file %s: %v\n", path, err)
+		}
+	}
+}
+
 func newRootCmd(cfg *config.VMConfig, path string, state configState) *cobra.Command {
 	fileCfg := *cfg
 	if cfg.ExtraQemuArgs != nil {
@@ -129,23 +181,7 @@ For advanced use cases, you can pass custom arguments directly to QEMU using the
 		SilenceErrors: true,
 		Args:          diskPathThenPassthrough,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if state == configStateMissing {
-				dir := filepath.Dir(path)
-				if err := os.MkdirAll(dir, 0700); err != nil {
-					fmt.Fprintf(os.Stderr, "Error creating config directory %s: %v\n", dir, err)
-				} else if err := config.Save(path, &fileCfg); err != nil {
-					fmt.Fprintf(os.Stderr, "Error creating config file %s: %v\n", path, err)
-				} else {
-					fmt.Fprintf(os.Stderr, "Created default config at %s\n", path)
-				}
-			} else if state == configStateMigrated {
-				if data, err := os.ReadFile(path); err == nil {
-					_ = os.WriteFile(path+".bak", data, 0600)
-				}
-				if err := config.Save(path, &fileCfg); err != nil {
-					fmt.Fprintf(os.Stderr, "Error saving config file %s: %v\n", path, err)
-				}
-			}
+			persistConfig(path, state, &fileCfg, cfg.DryRun)
 
 			return runQ2Boot(cmd, args, cfg, sha256Val)
 		},
@@ -247,6 +283,7 @@ func runQ2Boot(cmd *cobra.Command, args []string, cfg *config.VMConfig, sha256Va
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go func() { <-ctx.Done(); stop() }()
 
 	cfg, path, state := loadConfig()
 	root := newRootCmd(cfg, path, state)

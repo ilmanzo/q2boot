@@ -1,214 +1,404 @@
 //go:build e2e
 
-package e2e_test
+package main_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-// TestE2E is the main end-to-end test for q2boot. It builds the binary,
-// then runs a subtest for each supported architecture.
+type logReader struct {
+	mu   sync.Mutex
+	path string
+}
+
+func newLogReader(path string) *logReader {
+	return &logReader{path: path}
+}
+
+func (r *logReader) contains(needle []byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := os.ReadFile(r.path)
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(data, needle)
+}
+
+func (r *logReader) tail(lines int) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := os.ReadFile(r.path)
+	if err != nil {
+		return fmt.Sprintf("<error reading log: %v>", err)
+	}
+	allLines := strings.Split(string(data), "\n")
+	if len(allLines) > 0 && allLines[len(allLines)-1] == "" {
+		allLines = allLines[:len(allLines)-1]
+	}
+	if len(allLines) > lines {
+		allLines = allLines[len(allLines)-lines:]
+	}
+	return strings.Join(allLines, "\n")
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
 func TestE2E(t *testing.T) {
-	tempDir := t.TempDir()
-	q2bootPath := filepath.Join(tempDir, "q2boot_test_binary")
-
-	// Build the q2boot binary
-	buildCmd := exec.Command("go", "build", "-o", q2bootPath, ".")
-	if err := buildCmd.Run(); err != nil {
-		t.Fatalf("Failed to build q2boot binary: %v", err)
+	if _, err := exec.LookPath("sshpass"); err != nil {
+		t.Skip("sshpass not found")
 	}
 
-	// Define architectures and their disk images
-	diskImages := map[string]string{}
-	for _, arch := range []string{"x86_64", "aarch64", "ppc64le", "s390x"} {
-		matches, _ := filepath.Glob("../../diskimages/sle-16.0-" + arch + "-*-textmode*.qcow2")
-		if len(matches) > 0 {
-			diskImages[arch] = matches[0]
-		}
+	q2bootBin := filepath.Join(t.TempDir(), "q2boot")
+	buildCmd := exec.Command("go", "build", "-o", q2bootBin, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build q2boot: %v\nOutput: %s", err, string(out))
 	}
 
-	// Convert to absolute paths
-	for arch, path := range diskImages {
-		absPath, err := filepath.Abs(path)
-		if err != nil {
-			t.Fatalf("Failed to get absolute path for disk image %s: %v", path, err)
-		}
-		diskImages[arch] = absPath
-	}
-
-	// Run tests for each architecture
-	for arch, diskImage := range diskImages {
-		// Capture arch and diskImage in local variables for the closure
-		arch := arch
-		diskImage := diskImage
+	arches := []string{"x86_64", "aarch64", "ppc64le", "s390x"}
+	for _, arch := range arches {
 		t.Run(arch, func(t *testing.T) {
-			t.Parallel() // Run architecture tests in parallel
-			if _, err := os.Stat(diskImage); os.IsNotExist(err) {
-				t.Skipf("Disk image for %s not found at %s, skipping test", arch, diskImage)
+			t.Parallel()
+			image, uefiVars, err := findImage(arch)
+			if err != nil || image == "" {
+				t.Skipf("disk image for %s not found", arch)
 			}
-			runQ2BootAndCheck(t, q2bootPath, arch, diskImage)
+			runQ2Boot(t, q2bootBin, arch, image, uefiVars)
+		})
+	}
+
+	if os.Getenv("Q2BOOT_E2E_BOTH") == "1" {
+		t.Run("aarch64-no-uefi", func(t *testing.T) {
+			t.Parallel()
+			image, _, err := findImage("aarch64")
+			if err != nil || image == "" {
+				t.Skip("disk image for aarch64 not found")
+			}
+			runQ2Boot(t, q2bootBin, "aarch64", image, "")
 		})
 	}
 }
 
-// runQ2BootAndCheck starts q2boot, waits for a login prompt in the logs,
-// and then shuts down the VM via the QEMU monitor.
-func runQ2BootAndCheck(t *testing.T, q2bootPath string, arch string, diskImage string) {
-	// Overall timeout for the entire test run for this architecture
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+func getArchTimeout(arch string) time.Duration {
+	envKey := "Q2BOOT_E2E_TIMEOUT_" + strings.ToUpper(arch)
+	if val := os.Getenv(envKey); val != "" {
+		if sec, err := strconv.Atoi(val); err == nil && sec > 0 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	switch arch {
+	case "x86_64":
+		return 4 * time.Minute
+	case "aarch64":
+		return 10 * time.Minute
+	case "s390x":
+		return 10 * time.Minute
+	case "ppc64le":
+		return 25 * time.Minute
+	default:
+		return 10 * time.Minute
+	}
+}
+
+func assertSSHPortBinding(t *testing.T, port int) {
+	t.Helper()
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second)
+	if err != nil {
+		t.Fatalf("expected SSH port %d to listen on 127.0.0.1: %v", port, err)
+	}
+	conn.Close()
+
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+			target := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+			conn, err := net.DialTimeout("tcp", target, 500*time.Millisecond)
+			if err == nil {
+				conn.Close()
+				t.Fatalf("security violation: SSH port %d is reachable on non-loopback IP %s", port, ip.String())
+			}
+		}
+	}
+}
+
+func findImage(arch string) (imagePath, uefiVarsPath string, err error) {
+	dir := os.Getenv("Q2BOOT_E2E_IMAGES")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", "", fmt.Errorf("user home dir: %w", err)
+		}
+		dir = filepath.Join(home, "Downloads")
+	}
+
+	pattern := filepath.Join(dir, "*sle-*-"+arch+"-*.qcow2")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return "", "", fmt.Errorf("glob %s: %w", pattern, err)
+	}
+
+	for _, m := range matches {
+		if !strings.Contains(filepath.Base(m), "uefi-vars") {
+			imagePath = m
+			break
+		}
+	}
+
+	if arch == "aarch64" {
+		varsPattern := filepath.Join(dir, "*aarch64-uefi-vars.qcow2")
+		varsMatches, _ := filepath.Glob(varsPattern)
+		if len(varsMatches) > 0 {
+			uefiVarsPath = varsMatches[0]
+		}
+	}
+
+	return imagePath, uefiVarsPath, nil
+}
+
+func runQ2Boot(t *testing.T, q2bootBin, arch, image, uefiVars string) {
+	t.Helper()
+
+	timeout := getArchTimeout(arch)
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 
-	// Use a temporary config directory to avoid races
-	configDir := t.TempDir()
-	testConfigDir = configDir // This sets the global var in the main package
-
-	// Find a free port for the monitor
-	monitorPort, err := getFreePort()
-	if err != nil {
-		t.Fatalf("Failed to find a free monitor port: %v", err)
-	}
-
-	// Find a free port for SSH forwarding
 	sshPort, err := getFreePort()
 	if err != nil {
-		t.Fatalf("Failed to find a free SSH port: %v", err)
+		t.Fatalf("failed to allocate SSH port: %v", err)
+	}
+	var monitorPort int
+	for {
+		monitorPort, err = getFreePort()
+		if err != nil {
+			t.Fatalf("failed to allocate monitor port: %v", err)
+		}
+		if monitorPort != sshPort {
+			break
+		}
 	}
 
-	// Prepare the q2boot command
-	cmd := exec.CommandContext(ctx, q2bootPath,
-		diskImage,
+	logFile := filepath.Join(t.TempDir(), "serial.log")
+	args := []string{
+		image,
 		"-a", arch,
-		"--monitor-port", fmt.Sprintf("%d", monitorPort),
-		"--ssh-port", fmt.Sprintf("%d", sshPort),
-		"--confirm=false", // Ensure we don't wait for user input
-	)
-
-	// Capture stdout to check for login prompt
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatalf("Failed to get stdout pipe: %v", err)
+		"--ssh-port", strconv.Itoa(sshPort),
+		"--monitor-port", strconv.Itoa(monitorPort),
+		"--log-file", logFile,
+	}
+	if uefiVars != "" {
+		args = append(args, "--uefi-vars", uefiVars)
 	}
 
-	// Capture stderr for better error reporting
-	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, q2bootBin, args...)
+
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "XDG_CONFIG_HOME=") && !strings.HasPrefix(e, "HOME=") {
+			env = append(env, e)
+		}
+	}
+	cmd.Env = append(env, "XDG_CONFIG_HOME="+t.TempDir(), "HOME="+t.TempDir())
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("failed to open stdin pipe: %v", err)
+	}
+
+	var stderr safeBuffer
 	cmd.Stderr = &stderr
 
-	// Start the command and create a channel to receive its exit error
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("Failed to start q2boot command: %v", err)
+		t.Fatalf("failed to start q2boot: %v", err)
 	}
-	t.Logf("q2boot process started with PID %d", cmd.Process.Pid)
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
 
 	cmdDone := make(chan error, 1)
 	go func() {
 		cmdDone <- cmd.Wait()
 	}()
 
-	// Channel to signal when the login prompt is found
-	loginFound := make(chan struct{})
+	// GRUB waits forever on x86_64 and ppc64le serial consoles; press Enter periodically.
+	stdinCtx, cancelStdin := context.WithCancel(ctx)
+	defer cancelStdin()
 
-	// Goroutine to scan stdout for the login prompt
 	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := scanner.Text()
-			t.Logf("[stdout] %s", line)
-			if strings.Contains(line, "login:") {
-				t.Log("Login prompt found in stdout")
-				close(loginFound) // Signal that we found it
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stdinCtx.Done():
+				_ = stdin.Close()
 				return
+			case <-ticker.C:
+				if _, err := stdin.Write([]byte("\n")); err != nil {
+					_ = stdin.Close()
+					return
+				}
 			}
 		}
 	}()
 
-	bootTimeout := time.After(60 * time.Second)
+	reader := newLogReader(logFile)
+	if err := waitForLogin(ctx, reader, cmdDone); err != nil {
+		t.Fatalf("failed waiting for login: %v\nLast 40 lines of serial log:\n%s\nStderr:\n%s",
+			err, reader.tail(40), stderr.String())
+	}
+	cancelStdin()
 
-	// Wait for boot, command exit, or timeout
-	select {
-	case <-loginFound:
-		// Boot successful, now quit via monitor
-		t.Logf("Attempting to quit VM via monitor on port %d", monitorPort)
-		if err := quitViaMonitor(monitorPort); err != nil {
-			t.Errorf("Failed to send quit command via monitor: %v", err)
-			// If we can't quit gracefully, we have to be more forceful
-			if cmd.Process != nil {
-				cmd.Process.Kill()
-			}
-		}
+	assertSSHPortBinding(t, sshPort)
 
-	case err := <-cmdDone:
-		// Command exited before login prompt was found
-		t.Fatalf("q2boot exited prematurely with error: %v. Stderr:\n%s", err, stderr.String())
-
-	case <-bootTimeout:
-		// Timed out waiting for login
-		if cmd.Process != nil {
-			cmd.Process.Kill()
-		}
-		t.Fatalf("Timed out waiting for login prompt after 60s. Stderr:\n%s", stderr.String())
+	if err := sshUname(ctx, sshPort, arch); err != nil {
+		t.Fatalf("SSH verification failed: %v", err)
 	}
 
-	// Wait for the command to exit after sending quit
+	// Regression test for monitor bug in console mode.
+	if err := quitViaMonitor(monitorPort); err != nil {
+		t.Fatalf("failed to quit via monitor on port %d: %v", monitorPort, err)
+	}
+
 	select {
-	case err := <-cmdDone:
-		if err != nil {
-			// QEMU often exits with a non-zero status when quitting via monitor,
-			// which is expected. We just log it.
-			t.Logf("q2boot exited with: %v. This is often expected after quitting via monitor.", err)
-		} else {
-			t.Log("q2boot exited gracefully.")
-		}
-	case <-time.After(10 * time.Second):
-		t.Error("q2boot did not exit within 10 seconds after quit command")
+	case <-cmdDone:
+	case <-time.After(30 * time.Second):
 		if cmd.Process != nil {
-			cmd.Process.Kill()
+			_ = cmd.Process.Kill()
+		}
+		t.Fatal("q2boot did not exit within 30s after quit command")
+	}
+}
+
+func waitForLogin(ctx context.Context, reader *logReader, cmdDone <-chan error) error {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	loginBytes := []byte("login:")
+	for {
+		if reader.contains(loginBytes) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			if reader.contains(loginBytes) {
+				return nil
+			}
+			return fmt.Errorf("timeout waiting for login: %w", ctx.Err())
+		case err := <-cmdDone:
+			if reader.contains(loginBytes) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("q2boot exited prematurely: %w", err)
+			}
+			return errors.New("q2boot exited prematurely with exit status 0")
+		case <-ticker.C:
 		}
 	}
 }
 
-// quitViaMonitor connects to the QEMU monitor and sends the quit command.
+func sshUname(ctx context.Context, port int, arch string) error {
+	pw := os.Getenv("Q2BOOT_E2E_PASSWORD")
+	if pw == "" {
+		pw = "nots3cr3t"
+	}
+
+	var lastErr error
+	var lastStderr string
+	for attempt := 1; attempt <= 24; attempt++ {
+		cmd := exec.CommandContext(ctx, "sshpass",
+			"-p", pw,
+			"ssh",
+			"-p", strconv.Itoa(port),
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "ConnectTimeout=10",
+			"-o", "PreferredAuthentications=password",
+			"root@127.0.0.1",
+			"uname", "-m",
+		)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err == nil {
+			got := strings.TrimSpace(string(out))
+			if got != arch {
+				return fmt.Errorf("unexpected uname -m output: got %q, want %q", got, arch)
+			}
+			return nil
+		}
+		lastErr = err
+		lastStderr = strings.TrimSpace(stderr.String())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return fmt.Errorf("ssh failed after 24 attempts: %w (stderr: %s)", lastErr, lastStderr)
+}
+
 func quitViaMonitor(port int) error {
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second)
 	if err != nil {
-		return fmt.Errorf("could not connect to monitor: %w", err)
+		return fmt.Errorf("monitor connection refused: %w", err)
 	}
 	defer conn.Close()
 
-	// QEMU monitor might send a welcome message, read it to clear buffer
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	reader := bufio.NewReader(conn)
-	_, _ = reader.ReadString('\n')
-
-	// Send the quit command
-	_, err = conn.Write([]byte("quit\n"))
-	if err != nil {
-		return fmt.Errorf("could not send quit command: %w", err)
+	if _, err := conn.Write([]byte("quit\n")); err != nil {
+		return fmt.Errorf("failed to send quit command: %w", err)
 	}
-
 	return nil
 }
 
-// getFreePort asks the kernel for a free open port that is ready to use.
 func getFreePort() (int, error) {
-	addr, err := net.ResolveTCPAddr("tcp", "localhost:0")
+	addr, err := net.ResolveTCPAddr("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, err
 	}
-
 	l, err := net.ListenTCP("tcp", addr)
 	if err != nil {
 		return 0, err
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	port := l.Addr().(*net.TCPAddr).Port
+	return port, l.Close()
 }

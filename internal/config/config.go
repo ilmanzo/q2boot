@@ -72,8 +72,8 @@ func (c *VMConfig) Validate() error {
 		return fmt.Errorf("RAM must be between %d and %d GB, got %d", MinRAM, MaxRAM, c.RAMGb)
 	}
 
-	if net.ParseIP(c.SSHBind) == nil {
-		return fmt.Errorf("ssh bind address %q is not a valid IP", c.SSHBind)
+	if ip := net.ParseIP(c.SSHBind); ip == nil || ip.To4() == nil {
+		return fmt.Errorf("ssh bind address %q must be an IPv4 address", c.SSHBind)
 	}
 
 	if c.SSHPort < MinPrivilegedPort {

@@ -331,6 +331,180 @@ func TestConfigLifecycle(t *testing.T) {
 			t.Errorf("expected monitor_port to be numeric 2323, got %s", string(rawPort))
 		}
 	})
+
+	t.Run("migrate with .bak path pre-created as a directory fails backup and leaves config untouched", func(t *testing.T) {
+		tempDir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", tempDir)
+
+		q2bootDir := filepath.Join(tempDir, "q2boot")
+		if err := os.MkdirAll(q2bootDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyContent := []byte(`{"monitor_port":"2323","ram":0}`)
+		configPath := filepath.Join(q2bootDir, "config.json")
+		if err := os.WriteFile(configPath, legacyContent, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		bakPath := configPath + ".bak"
+		if err := os.Mkdir(bakPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		tempDisk := filepath.Join(tempDir, "disk.img")
+		if err := os.WriteFile(tempDisk, []byte("disk"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := run(t, nil, tempDisk)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.MockVM == nil {
+			t.Fatal("expected mock VM to be created")
+		}
+
+		dataAfter, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("failed to read config file %s: %v", configPath, err)
+		}
+		if !bytes.Equal(dataAfter, legacyContent) {
+			t.Fatalf("config.json modified despite backup failure; got %q, want %q", string(dataAfter), string(legacyContent))
+		}
+	})
+
+	t.Run("pre-existing config.json.bak preserves original .bak and creates timestamped backup", func(t *testing.T) {
+		tempDir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", tempDir)
+
+		q2bootDir := filepath.Join(tempDir, "q2boot")
+		if err := os.MkdirAll(q2bootDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyContent := `{"monitor_port":"2323","ram":0}`
+		configPath := filepath.Join(q2bootDir, "config.json")
+		if err := os.WriteFile(configPath, []byte(legacyContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		bakPath := configPath + ".bak"
+		origBakContent := "original-bak-file-content"
+		if err := os.WriteFile(bakPath, []byte(origBakContent), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		tempDisk := filepath.Join(tempDir, "disk.img")
+		if err := os.WriteFile(tempDisk, []byte("disk"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := run(t, nil, tempDisk)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.MockVM == nil {
+			t.Fatal("expected mock VM to be created")
+		}
+
+		bakData, err := os.ReadFile(bakPath)
+		if err != nil {
+			t.Fatalf("failed to read .bak file: %v", err)
+		}
+		if string(bakData) != origBakContent {
+			t.Errorf("original .bak was modified: got %q, want %q", string(bakData), origBakContent)
+		}
+
+		matches, err := filepath.Glob(configPath + ".bak.*")
+		if err != nil {
+			t.Fatalf("filepath.Glob failed: %v", err)
+		}
+		if len(matches) != 1 {
+			t.Fatalf("expected 1 timestamped backup file, found %d: %v", len(matches), matches)
+		}
+
+		tsData, err := os.ReadFile(matches[0])
+		if err != nil {
+			t.Fatalf("failed to read timestamped backup %s: %v", matches[0], err)
+		}
+		if string(tsData) != legacyContent {
+			t.Errorf("timestamped backup content = %q, want %q", string(tsData), legacyContent)
+		}
+	})
+
+	t.Run("dry-run with missing config creates no config.json", func(t *testing.T) {
+		tempDir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", tempDir)
+
+		tempDisk := filepath.Join(tempDir, "disk.img")
+		if err := os.WriteFile(tempDisk, []byte("disk"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := run(t, nil, "--dry-run", tempDisk)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.MockVM == nil {
+			t.Fatal("expected mock VM to be created")
+		}
+
+		configPath := filepath.Join(tempDir, "q2boot", "config.json")
+		if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected config.json not to exist under --dry-run, got stat err: %v", err)
+		}
+	})
+
+	t.Run("dry-run with legacy config leaves file unchanged and creates no .bak", func(t *testing.T) {
+		tempDir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", tempDir)
+
+		q2bootDir := filepath.Join(tempDir, "q2boot")
+		if err := os.MkdirAll(q2bootDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyContent := []byte(`{"monitor_port":"2323","ram":0}`)
+		configPath := filepath.Join(q2bootDir, "config.json")
+		if err := os.WriteFile(configPath, legacyContent, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		tempDisk := filepath.Join(tempDir, "disk.img")
+		if err := os.WriteFile(tempDisk, []byte("disk"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := run(t, nil, "--dry-run", tempDisk)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.MockVM == nil {
+			t.Fatal("expected mock VM to be created")
+		}
+
+		dataAfter, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("failed to read config file %s: %v", configPath, err)
+		}
+		if !bytes.Equal(dataAfter, legacyContent) {
+			t.Errorf("config.json was modified under --dry-run: got %q, want %q", string(dataAfter), string(legacyContent))
+		}
+
+		bakPath := configPath + ".bak"
+		if _, err := os.Stat(bakPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected .bak not to exist under --dry-run, got stat err: %v", err)
+		}
+
+		matches, err := filepath.Glob(configPath + ".bak.*")
+		if err != nil {
+			t.Fatalf("filepath.Glob failed: %v", err)
+		}
+		if len(matches) > 0 {
+			t.Errorf("expected no timestamped backup under --dry-run, found: %v", matches)
+		}
+	})
 }
 
 func TestErrorPathNonexistentDisk(t *testing.T) {
