@@ -2,13 +2,18 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
+	"github.com/ilmanzo/q2boot/internal/vm"
 	"github.com/spf13/cobra"
 )
 
@@ -70,7 +75,7 @@ func checkKVM() bool {
 	}
 	fmt.Println("   - CPU virtualization support is enabled.")
 
-	if _, err := osStat("/dev/kvm"); os.IsNotExist(err) {
+	if _, err := osStat("/dev/kvm"); errors.Is(err, fs.ErrNotExist) {
 		fmt.Println("   ❌ KVM kernel module is not loaded.")
 		fmt.Println("      -> Hint: Run 'sudo modprobe kvm_intel' or 'sudo modprobe kvm_amd'.")
 		return false
@@ -116,10 +121,7 @@ func checkQEMU() []string {
 		return nil
 	}
 
-	archList := make([]string, 0, len(foundArches))
-	for arch := range foundArches {
-		archList = append(archList, arch)
-	}
+	archList := slices.Sorted(maps.Keys(foundArches))
 	fmt.Printf("   ✅ Found QEMU binaries for architectures: %s\n", strings.Join(archList, ", "))
 	return archList
 }
@@ -127,28 +129,22 @@ func checkQEMU() []string {
 func checkFirmware() {
 	fmt.Println("\n3. Checking for optional UEFI firmware")
 
-	aarch64EfiDir := "/usr/share/qemu-efi-aarch64/"
-	if files, err := os.ReadDir(aarch64EfiDir); err == nil && len(files) > 0 {
-		for _, file := range files {
-			if !file.IsDir() {
-				fmt.Printf("   ✅ Found aarch64 UEFI firmware: %s\n", filepath.Join(aarch64EfiDir, file.Name()))
-				return
+	candidates := vm.UEFIFirmwareCandidates()
+	for _, arch := range slices.Sorted(maps.Keys(candidates)) {
+		var foundPath string
+		for _, p := range candidates[arch] {
+			if _, err := osStat(p); err == nil {
+				foundPath = p
+				break
 			}
 		}
-	}
-
-	qemuDir := "/usr/share/qemu/"
-	if files, err := os.ReadDir(qemuDir); err == nil {
-		for _, file := range files {
-			if !file.IsDir() && strings.HasSuffix(file.Name(), ".bin") {
-				fmt.Printf("   ✅ Found firmware file: %s\n", filepath.Join(qemuDir, file.Name()))
-				return
-			}
+		if foundPath != "" {
+			fmt.Printf("   ✅ Found %s UEFI firmware: %s\n", arch, foundPath)
+		} else {
+			fmt.Println("   - UEFI firmware not found in common locations (optional but recommended).")
+			fmt.Printf("     -> Hint: For %s, install 'qemu-efi-%s' or 'edk2-%s'.\n", arch, arch, arch)
 		}
 	}
-
-	fmt.Println("   - UEFI firmware not found in common locations (optional but recommended).")
-	fmt.Println("     -> Hint: For aarch64, install 'qemu-efi-aarch64' or 'edk2-aarch64'.")
 }
 
 func checkVirtCat() bool {

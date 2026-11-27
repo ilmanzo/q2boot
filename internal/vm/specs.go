@@ -141,6 +141,21 @@ func (v *archVM) uefiArgs() []string {
 	if v.FirmwarePath == "" || v.DiskPath == "" {
 		return nil
 	}
+	if v.UEFIVars != "" {
+		format := "raw"
+		if f, err := os.Open(v.UEFIVars); err == nil {
+			buf := make([]byte, 4)
+			n, _ := io.ReadFull(f, buf)
+			f.Close()
+			if n == 4 && string(buf) == "QFI\xfb" {
+				format = "qcow2"
+			}
+		}
+		return []string{
+			"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", v.FirmwarePath),
+			"-drive", fmt.Sprintf("if=pflash,format=%s,file=%s", format, v.UEFIVars),
+		}
+	}
 	// Size and template come from the vars blob, not the code blob — they can
 	// differ across distros even though both are currently 64 MiB on SUSE/Debian.
 	varsTemplate := v.VarsTemplatePath
@@ -154,6 +169,12 @@ func (v *archVM) uefiArgs() []string {
 		return nil
 	}
 	varsPath := v.DiskPath + ".vars"
+	if v.DryRun {
+		return []string{
+			"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", v.FirmwarePath),
+			"-drive", fmt.Sprintf("if=pflash,format=raw,file=%s", varsPath),
+		}
+	}
 	if err := ensureVarsFile(varsPath, info.Size(), varsTemplate); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: cannot prepare UEFI vars file %s: %v (skipping UEFI pflash)\n", varsPath, err)
 		return nil
@@ -172,10 +193,29 @@ func (v *archVM) GetDiskArgs() []string {
 }
 
 func (v *archVM) GetNetworkArgs() []string {
+	sshBind := v.SSHBind
+	if sshBind == "" {
+		sshBind = localhostAddress
+	}
 	return []string{
-		"-netdev", fmt.Sprintf("user,id=%s,hostfwd=tcp::%d-:22", v.spec.NetID, v.SSHPort),
+		"-netdev", fmt.Sprintf("user,id=%s,hostfwd=tcp:%s:%d-:22", v.spec.NetID, sshBind, v.SSHPort),
 		"-device", fmt.Sprintf("%s,netdev=%s,mq=on", v.spec.NetBus, v.spec.NetID),
 	}
+}
+
+func (v *archVM) Validate() error {
+	if err := v.BaseVM.Validate(); err != nil {
+		return err
+	}
+	if v.UEFIVars != "" {
+		if len(v.spec.UEFIFirmware) == 0 {
+			return fmt.Errorf("--uefi-vars is only supported on architectures with UEFI firmware (aarch64)")
+		}
+		if _, err := os.Stat(v.UEFIVars); err != nil {
+			return fmt.Errorf("UEFI vars file not found: %w", err)
+		}
+	}
+	return nil
 }
 
 func (v *archVM) GetGraphicalArgs() []string {

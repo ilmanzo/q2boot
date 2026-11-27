@@ -3,9 +3,12 @@ package detector
 
 import (
 	"bytes"
+	"debug/elf"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -32,7 +35,8 @@ var DetectArchitecture = func(diskPath string) (string, error) {
 }
 
 func detectByFilename(diskPath string) (string, error) {
-	if m := archFilenameRe.FindStringSubmatch(strings.ToLower(diskPath)); m != nil {
+	base := strings.ToLower(filepath.Base(diskPath))
+	if m := archFilenameRe.FindStringSubmatch(base); m != nil {
 		return m[1], nil
 	}
 	return "", fmt.Errorf("could not deduce architecture from filename for '%s'", diskPath)
@@ -74,8 +78,7 @@ var HasLUKSPartition = func(diskPath string) bool {
 	return bytes.Contains(types, []byte("crypto_LUKS"))
 }
 
-// detectByVirtCat pipes `virt-cat <disk> /bin/sh | file -`; the ELF header
-// `file` reports is the only reliable cross-distro arch signal.
+// detectByVirtCat runs `virt-cat <disk> /bin/sh` and parses the ELF header.
 func detectByVirtCat(diskPath string) (string, error) {
 	if _, err := exec.LookPath("virt-cat"); err != nil {
 		return "", fmt.Errorf("virt-cat not found; please install guestfs-tools (package name may be 'guestfs-tools' or 'libguestfs-tools')")
@@ -83,45 +86,42 @@ func detectByVirtCat(diskPath string) (string, error) {
 
 	fmt.Fprintln(os.Stderr, "Detecting architecture using virt-cat (this may take a while)...")
 
-	cmdVirt := exec.Command("virt-cat", diskPath, "/bin/sh")
-	stdoutPipe, err := cmdVirt.StdoutPipe()
+	out, err := exec.Command("virt-cat", diskPath, "/bin/sh").Output()
 	if err != nil {
-		return "", fmt.Errorf("failed to prepare virt-cat pipe: %w", err)
+		var stderr string
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			stderr = strings.TrimSpace(string(exitErr.Stderr))
+		}
+		if stderr != "" {
+			return "", fmt.Errorf("virt-cat failed: %w; output: %s", err, stderr)
+		}
+		return "", fmt.Errorf("virt-cat failed: %w", err)
 	}
 
-	var buf bytes.Buffer
-	cmdFile := exec.Command("file", "-")
-	cmdFile.Stdin = stdoutPipe
-	cmdFile.Stdout = &buf
-	cmdFile.Stderr = &buf
+	return archFromELF(out)
+}
 
-	if err := cmdFile.Start(); err != nil {
-		return "", fmt.Errorf("failed to start file command: %w", err)
+func archFromELF(data []byte) (string, error) {
+	f, err := elf.NewFile(bytes.NewReader(data))
+	if err != nil {
+		return "", err
 	}
-	if err := cmdVirt.Start(); err != nil {
-		cmdFile.Wait()
-		return "", fmt.Errorf("virt-cat failed to start: %w", err)
-	}
-	if err := cmdVirt.Wait(); err != nil {
-		cmdFile.Wait()
-		return "", fmt.Errorf("virt-cat failed: %w; output: %s", err, strings.TrimSpace(buf.String()))
-	}
-	if err := cmdFile.Wait(); err != nil {
-		return "", fmt.Errorf("file command failed: %w; output: %s", err, strings.TrimSpace(buf.String()))
-	}
-
-	output := strings.ToLower(buf.String())
-	if strings.Contains(output, "elf") && strings.Contains(output, "aarch64") {
-		return "aarch64", nil
-	}
-	if strings.Contains(output, "elf") && (strings.Contains(output, "powerpc") || strings.Contains(output, "ppc64")) {
-		return "ppc64le", nil
-	}
-	if strings.Contains(output, "elf") && (strings.Contains(output, "s390") || strings.Contains(output, "s/390")) {
-		return "s390x", nil
-	}
-	if strings.Contains(output, "elf") && strings.Contains(output, "x86-64") {
+	switch f.Machine {
+	case elf.EM_X86_64:
 		return "x86_64", nil
+	case elf.EM_AARCH64:
+		return "aarch64", nil
+	case elf.EM_PPC64:
+		if f.ByteOrder == binary.LittleEndian {
+			return "ppc64le", nil
+		}
+		return "", fmt.Errorf("big-endian ppc64 is not supported")
+	case elf.EM_S390:
+		if f.Class == elf.ELFCLASS64 {
+			return "s390x", nil
+		}
+		return "", fmt.Errorf("unsupported ELF machine %v", f.Machine)
+	default:
+		return "", fmt.Errorf("unsupported ELF machine %v", f.Machine)
 	}
-	return "", fmt.Errorf("virt-cat/file did not reveal a clear ELF architecture for '%s'; output: %s", diskPath, strings.TrimSpace(output))
 }

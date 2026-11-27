@@ -37,9 +37,10 @@ func CheckAvailableQEMUBinaries() map[string]bool {
 
 func GetMissingQEMUBinaries() []string {
 	var missing []string
-	for arch, ok := range CheckAvailableQEMUBinaries() {
-		if !ok {
-			missing = append(missing, arch)
+	avail := CheckAvailableQEMUBinaries()
+	for _, s := range archSpecs {
+		if !avail[s.Arch] {
+			missing = append(missing, s.Arch)
 		}
 	}
 	return missing
@@ -61,4 +62,16 @@ func GetInstallationInstructions(binary string) string {
 		"  - SUSE/openSUSE: sudo zypper install qemu-%s\n"+
 		"  - Arch Linux: sudo pacman -S qemu-system-%s\n"+
 		"  - macOS: brew install qemu", pkgs.Ubuntu, pkgs.SUSE, pkgs.Arch)
+}
+
+func UEFIFirmwareCandidates() map[string][]string {
+	out := make(map[string][]string)
+	for _, s := range archSpecs {
+		if len(s.UEFIFirmware) > 0 {
+			candidates := make([]string, len(s.UEFIFirmware))
+			copy(candidates, s.UEFIFirmware)
+			out[s.Arch] = candidates
+		}
+	}
+	return out
 }

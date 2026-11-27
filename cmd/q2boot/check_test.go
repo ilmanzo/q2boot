@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/ilmanzo/q2boot/internal/vm"
 )
 
 func TestCheckVirtCat(t *testing.T) {
@@ -172,4 +174,45 @@ func TestCheckKVM(t *testing.T) {
 			t.Error("Expected checkKVM to return false, but it returned true")
 		}
 	})
+}
+
+func TestCheckFirmware(t *testing.T) {
+	originalStat := osStat
+	defer func() {
+		osStat = originalStat
+	}()
+
+	candidates := vm.UEFIFirmwareCandidates()
+	aarch64Candidates, ok := candidates["aarch64"]
+	if !ok || len(aarch64Candidates) < 2 {
+		t.Fatalf("expected at least 2 aarch64 firmware candidates, got %v", aarch64Candidates)
+	}
+
+	secondCandidate := aarch64Candidates[1]
+
+	osStat = func(name string) (os.FileInfo, error) {
+		if name == secondCandidate {
+			return nil, nil
+		}
+		return nil, os.ErrNotExist
+	}
+
+	oldStdout := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+
+	checkFirmware()
+
+	w.Close()
+	os.Stdout = oldStdout
+	var buf bytes.Buffer
+	io.Copy(&buf, r)
+	output := buf.String()
+
+	if !strings.Contains(output, secondCandidate) {
+		t.Errorf("expected checkFirmware output to mention second candidate %q, got:\n%s", secondCandidate, output)
+	}
+	if strings.Contains(output, aarch64Candidates[0]) {
+		t.Errorf("expected checkFirmware output not to mention first candidate %q, got:\n%s", aarch64Candidates[0], output)
+	}
 }

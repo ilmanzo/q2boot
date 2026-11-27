@@ -1,11 +1,15 @@
 package vm
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ilmanzo/q2boot/internal/config"
 )
@@ -376,12 +380,12 @@ func TestGetInstallationInstructions(t *testing.T) {
 
 func TestIsPortAvailable(t *testing.T) {
 	// Test with port 0 (should be available)
-	if !IsPortAvailable(0) {
+	if !isPortAvailable(localhostAddress, 0) {
 		t.Error("Port 0 should be available")
 	}
 
 	// Test with a high port number that's unlikely to be in use
-	if !IsPortAvailable(65432) {
+	if !isPortAvailable(localhostAddress, 65432) {
 		t.Error("Port 65432 should be available")
 	}
 }
@@ -389,19 +393,29 @@ func TestIsPortAvailable(t *testing.T) {
 func TestValidatePortsAvailable(t *testing.T) {
 	tests := []struct {
 		name        string
+		sshBind     string
 		sshPort     uint16
 		monitorPort uint16
 		shouldError bool
 	}{
 		{
 			name:        "valid available ports",
+			sshBind:     "127.0.0.1",
 			sshPort:     9999,
 			monitorPort: 9998,
 			shouldError: false,
 		},
 		{
 			name:        "monitor port disabled",
+			sshBind:     "127.0.0.1",
 			sshPort:     9997,
+			monitorPort: 0,
+			shouldError: false,
+		},
+		{
+			name:        "empty sshBind falls back to localhost",
+			sshBind:     "",
+			sshPort:     9996,
 			monitorPort: 0,
 			shouldError: false,
 		},
@@ -409,9 +423,9 @@ func TestValidatePortsAvailable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidatePortsAvailable(tt.sshPort, tt.monitorPort)
+			err := validatePortsAvailable(tt.sshBind, tt.sshPort, tt.monitorPort)
 			if (err != nil) != tt.shouldError {
-				t.Errorf("ValidatePortsAvailable() error = %v, shouldError %v", err, tt.shouldError)
+				t.Errorf("validatePortsAvailable() error = %v, shouldError %v", err, tt.shouldError)
 			}
 		})
 	}
@@ -465,12 +479,35 @@ func TestBuildArgs(t *testing.T) {
 			notWantArgs: []string{"-snapshot"},
 		},
 		{
+			name: "graphical mode with nographic fallback and monitor port",
+			setupVM: func(vm *MockVM) {
+				vm.Graphical = true
+				vm.MonitorPort = 9999
+				vm.GetGraphicalArgsFunc = func() []string {
+					return []string{"-nographic", "-serial", "stdio"}
+				}
+			},
+			wantArgs:    []string{"-nographic", "-serial", "stdio", "-monitor", "telnet:127.0.0.1:9999,server,nowait"},
+			notWantArgs: []string{"-monitor none"},
+		},
+		{
 			name: "with monitor port",
 			setupVM: func(vm *MockVM) {
 				vm.MonitorPort = 9999
 			},
 			wantArgs:    []string{"-monitor", "telnet:127.0.0.1:9999,server,nowait"},
 			notWantArgs: []string{},
+		},
+		{
+			name: "console with mon:stdio and monitor port",
+			setupVM: func(vm *MockVM) {
+				vm.MonitorPort = 9999
+				vm.GetNonGraphicalDisplayArgsFunc = func() []string {
+					return []string{"-nographic", "-serial", "mon:stdio"}
+				}
+			},
+			wantArgs:    []string{"mon:stdio", "-monitor", "telnet:127.0.0.1:9999,server,nowait"},
+			notWantArgs: []string{"-monitor none"},
 		},
 		{
 			name: "common args present",
@@ -501,7 +538,7 @@ func TestBuildArgs(t *testing.T) {
 			}
 
 			// Build the args
-			args := vm.buildArgs(vm, nil)
+			args := vm.buildArgs()
 			argsStr := " " + strings.Join(args, " ") + " "
 
 			// Check for wanted arguments
@@ -527,7 +564,7 @@ func TestBuildArgsWithExtraArgs(t *testing.T) {
 	extraArgs := []string{"-foo", "bar", "-baz"}
 	vm.ExtraQemuArgs = extraArgs
 
-	args := vm.buildArgs(vm, nil)
+	args := vm.buildArgs()
 	argsStr := " " + strings.Join(args, " ") + " "
 
 	for _, extraArg := range extraArgs {
@@ -546,20 +583,288 @@ func TestFormatCommand(t *testing.T) {
 }
 
 func TestRunVMDryRun(t *testing.T) {
-	DryRun = true
-	defer func() { DryRun = false }()
-	if err := RunVM("/bin/false", []string{"--ignored"}, false, ""); err != nil {
+	if err := RunVM(context.Background(), "/bin/false", []string{"--ignored"}, RunOptions{DryRun: true}); err != nil {
 		t.Errorf("dry-run RunVM should not error, got: %v", err)
 	}
 }
 
-func TestPrintLogTail(t *testing.T) {
-	tmp := filepath.Join(t.TempDir(), "x.log")
-	if err := os.WriteFile(tmp, []byte("a\nb\nc\nd\ne\n"), 0600); err != nil {
+func TestX86ConsoleMonitorPort(t *testing.T) {
+	v, err := CreateVM("x86_64")
+	if err != nil {
+		t.Fatalf("CreateVM(x86_64): %v", err)
+	}
+	arch := v.(*archVM)
+	arch.MonitorPort = 4444
+	args := arch.buildArgs()
+
+	var hasMonitorTelnet, hasMonStdio bool
+	for i, a := range args {
+		if a == "-monitor" && i+1 < len(args) && args[i+1] == "telnet:127.0.0.1:4444,server,nowait" {
+			hasMonitorTelnet = true
+		}
+		if a == "mon:stdio" {
+			hasMonStdio = true
+		}
+	}
+	if !hasMonitorTelnet {
+		t.Errorf("expected args to contain -monitor telnet:127.0.0.1:4444,server,nowait, got: %v", args)
+	}
+	if !hasMonStdio {
+		t.Errorf("expected args to still contain mon:stdio, got: %v", args)
+	}
+}
+
+func TestSSHBindHostfwd(t *testing.T) {
+	tests := []struct {
+		name     string
+		sshBind  string
+		expected string
+	}{
+		{
+			name:     "explicit 127.0.0.1",
+			sshBind:  "127.0.0.1",
+			expected: "hostfwd=tcp:127.0.0.1:2222-:22",
+		},
+		{
+			name:     "explicit 0.0.0.0",
+			sshBind:  "0.0.0.0",
+			expected: "hostfwd=tcp:0.0.0.0:2222-:22",
+		},
+		{
+			name:     "empty fallback to 127.0.0.1",
+			sshBind:  "",
+			expected: "hostfwd=tcp:127.0.0.1:2222-:22",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v, err := CreateVM("x86_64")
+			if err != nil {
+				t.Fatalf("CreateVM(x86_64): %v", err)
+			}
+			arch := v.(*archVM)
+			arch.SSHBind = tt.sshBind
+			netArgs := arch.GetNetworkArgs()
+			joined := strings.Join(netArgs, " ")
+			if !strings.Contains(joined, tt.expected) {
+				t.Errorf("GetNetworkArgs() = %v, want to contain %q", netArgs, tt.expected)
+			}
+		})
+	}
+}
+
+func TestUEFIVarsFormatDetection(t *testing.T) {
+	v, err := CreateVM("aarch64")
+	if err != nil {
+		t.Fatalf("CreateVM(aarch64): %v", err)
+	}
+	arch := v.(*archVM)
+	tmpDir := t.TempDir()
+
+	fwPath := filepath.Join(tmpDir, "fw.bin")
+	if err := os.WriteFile(fwPath, []byte("fake_fw"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	// We can't easily capture stderr without a pipe dance; just check it
-	// doesn't panic/error and a missing file is a silent no-op.
-	printLogTail(tmp, 3)
-	printLogTail("/no/such/log", 3)
+	arch.FirmwarePath = fwPath
+	arch.DiskPath = filepath.Join(tmpDir, "disk.qcow2")
+	diskVarsPath := arch.DiskPath + ".vars"
+
+	// Subtest 1: qcow2 magic temp file
+	qcow2VarsPath := filepath.Join(tmpDir, "custom_qcow2.vars")
+	if err := os.WriteFile(qcow2VarsPath, []byte("QFI\xfb\x00\x00\x00\x03"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	arch.UEFIVars = qcow2VarsPath
+
+	args := arch.GetArchArgs()
+	argsStr := strings.Join(args, " ")
+	expectedQcow2Drive := fmt.Sprintf("if=pflash,format=qcow2,file=%s", qcow2VarsPath)
+	if !strings.Contains(argsStr, expectedQcow2Drive) {
+		t.Errorf("GetArchArgs() missing %q, got: %v", expectedQcow2Drive, args)
+	}
+	if _, err := os.Stat(diskVarsPath); !os.IsNotExist(err) {
+		t.Errorf("expected %s not to be created, but it exists", diskVarsPath)
+	}
+
+	// Subtest 2: raw file
+	rawVarsPath := filepath.Join(tmpDir, "custom_raw.vars")
+	if err := os.WriteFile(rawVarsPath, []byte("RAW_FORMAT_MAGIC"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	arch.UEFIVars = rawVarsPath
+
+	args = arch.GetArchArgs()
+	argsStr = strings.Join(args, " ")
+	expectedRawDrive := fmt.Sprintf("if=pflash,format=raw,file=%s", rawVarsPath)
+	if !strings.Contains(argsStr, expectedRawDrive) {
+		t.Errorf("GetArchArgs() missing %q, got: %v", expectedRawDrive, args)
+	}
+	if _, err := os.Stat(diskVarsPath); !os.IsNotExist(err) {
+		t.Errorf("expected %s not to be created, but it exists", diskVarsPath)
+	}
 }
+
+func TestAARCH64DryRunUEFI(t *testing.T) {
+	v, err := CreateVM("aarch64")
+	if err != nil {
+		t.Fatalf("CreateVM(aarch64): %v", err)
+	}
+	arch := v.(*archVM)
+	tmpDir := t.TempDir()
+
+	fwPath := filepath.Join(tmpDir, "fw.bin")
+	if err := os.WriteFile(fwPath, []byte("fake_fw"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	tplPath := filepath.Join(tmpDir, "vars_template.bin")
+	if err := os.WriteFile(tplPath, []byte("template_bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	arch.FirmwarePath = fwPath
+	arch.VarsTemplatePath = tplPath
+	arch.DiskPath = filepath.Join(tmpDir, "dryrun_disk.qcow2")
+	arch.DryRun = true
+
+	varsPath := arch.DiskPath + ".vars"
+
+	args := arch.GetArchArgs()
+	argsStr := strings.Join(args, " ")
+	expectedDrive := fmt.Sprintf("if=pflash,format=raw,file=%s", varsPath)
+	if !strings.Contains(argsStr, expectedDrive) {
+		t.Errorf("GetArchArgs() missing expected vars drive %q, got: %v", expectedDrive, args)
+	}
+
+	if _, err := os.Stat(varsPath); !os.IsNotExist(err) {
+		t.Errorf("expected varsPath %s not to be created when DryRun=true", varsPath)
+	}
+}
+
+func TestRunVMExitErrors(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. RunVM with binary "false" => errors.As *ExitError Code==1
+	err := RunVM(ctx, "false", nil, RunOptions{})
+	if err == nil {
+		t.Fatalf("expected error from RunVM('false'), got nil")
+	}
+	var exitErr *ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected *ExitError, got %T: %v", err, err)
+	}
+	if exitErr.Code != 1 {
+		t.Errorf("expected Code==1, got %d", exitErr.Code)
+	}
+	if exitErr.Signal != "" {
+		t.Errorf("expected empty Signal, got %q", exitErr.Signal)
+	}
+	if exitErr.Error() != "QEMU exited with status 1" {
+		t.Errorf("expected 'QEMU exited with status 1', got %q", exitErr.Error())
+	}
+
+	// 2. "sh -c 'kill -TERM $$'" => Signal=="terminated"
+	err = RunVM(ctx, "sh", []string{"-c", "kill -TERM $$"}, RunOptions{})
+	if err == nil {
+		t.Fatalf("expected error from kill -TERM, got nil")
+	}
+	exitErr = nil
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected *ExitError, got %T: %v", err, err)
+	}
+	if exitErr.Signal != "terminated" {
+		t.Errorf("expected Signal=='terminated', got %q", exitErr.Signal)
+	}
+	if exitErr.Error() != "QEMU terminated by signal terminated" {
+		t.Errorf("expected 'QEMU terminated by signal terminated', got %q", exitErr.Error())
+	}
+
+	// 3. Ctx cancel on "sleep 30" returns within 15s
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	err = RunVM(cancelCtx, "sleep", []string{"30"}, RunOptions{})
+	elapsed := time.Since(start)
+	if elapsed > 15*time.Second {
+		t.Errorf("expected RunVM with canceled context to return within 15s, took %v", elapsed)
+	}
+	if err == nil {
+		t.Errorf("expected error from canceled RunVM, got nil")
+	}
+}
+
+func TestGetMissingQEMUBinariesDeterministic(t *testing.T) {
+	call1 := GetMissingQEMUBinaries()
+	call2 := GetMissingQEMUBinaries()
+
+	if !slices.Equal(call1, call2) {
+		t.Fatalf("GetMissingQEMUBinaries() non-deterministic: %v != %v", call1, call2)
+	}
+
+	var expected []string
+	for _, s := range archSpecs {
+		if slices.Contains(call1, s.Arch) {
+			expected = append(expected, s.Arch)
+		}
+	}
+	if !slices.Equal(call1, expected) {
+		t.Errorf("GetMissingQEMUBinaries() order mismatch: got %v, want %v", call1, expected)
+	}
+}
+
+func TestValidateDiskPathAndUEFIVars(t *testing.T) {
+	// BaseVM.Validate does not error on empty DiskPath
+	mock := NewMockVM()
+	base := NewBaseVM()
+	base.self = &mockWithBinary{MockVM: mock, bin: "ls"}
+	base.DiskPath = ""
+	if err := base.Validate(); err != nil {
+		t.Errorf("BaseVM.Validate() should not fail on empty DiskPath, got: %v", err)
+	}
+
+	// archVM.Validate with UEFIVars on unsupported arch (x86_64)
+	x86, err := CreateVM("x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	x86Arch := x86.(*archVM)
+	x86Arch.spec.Binary = "ls"
+	x86Arch.UEFIVars = "/some/vars/file"
+	err = x86Arch.Validate()
+	if err == nil || !strings.Contains(err.Error(), "--uefi-vars is only supported on architectures with UEFI firmware (aarch64)") {
+		t.Errorf("expected --uefi-vars unsupported error, got: %v", err)
+	}
+
+	// archVM.Validate with UEFIVars missing file on aarch64
+	arm, err := CreateVM("aarch64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	armArch := arm.(*archVM)
+	armArch.spec.Binary = "ls"
+	armArch.UEFIVars = "/nonexistent/vars/file/123456"
+	err = armArch.Validate()
+	if err == nil || !strings.Contains(err.Error(), "UEFI vars file not found") {
+		t.Errorf("expected UEFI vars file not found error, got: %v", err)
+	}
+
+	// archVM.Validate with UEFIVars valid file on aarch64
+	validVars := filepath.Join(t.TempDir(), "vars.fd")
+	if err := os.WriteFile(validVars, []byte("vars"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	armArch.UEFIVars = validVars
+	if err := armArch.Validate(); err != nil {
+		t.Errorf("expected valid UEFIVars to succeed, got: %v", err)
+	}
+}
+
+type mockWithBinary struct {
+	*MockVM
+	bin string
+}
+
+func (m *mockWithBinary) QEMUBinary() string { return m.bin }

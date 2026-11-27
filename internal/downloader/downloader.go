@@ -1,9 +1,11 @@
 package downloader
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -27,17 +29,25 @@ var httpClient = &http.Client{
 	},
 }
 
+func normalizeSHA(expectedHex string) (string, error) {
+	expectedHex = strings.ToLower(strings.TrimSpace(expectedHex))
+	if len(expectedHex) != 64 {
+		return "", fmt.Errorf("invalid SHA-256: expected 64 hex chars, got %d", len(expectedHex))
+	}
+	if _, err := hex.DecodeString(expectedHex); err != nil {
+		return "", fmt.Errorf("invalid SHA-256: %w", err)
+	}
+	return expectedHex, nil
+}
+
 // VerifySHA256 returns nil iff the file at path hashes to expectedHex
 // (case-insensitive). Use this for downloaded images: a fast Content-Length
 // check catches truncation, but only a hash catches a tampered/wrong-file
 // upstream.
 func VerifySHA256(path, expectedHex string) error {
-	expectedHex = strings.ToLower(strings.TrimSpace(expectedHex))
-	if len(expectedHex) != 64 {
-		return fmt.Errorf("invalid SHA-256: expected 64 hex chars, got %d", len(expectedHex))
-	}
-	if _, err := hex.DecodeString(expectedHex); err != nil {
-		return fmt.Errorf("invalid SHA-256: %w", err)
+	norm, err := normalizeSHA(expectedHex)
+	if err != nil {
+		return err
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -49,8 +59,8 @@ func VerifySHA256(path, expectedHex string) error {
 		return fmt.Errorf("hash %s: %w", path, err)
 	}
 	got := hex.EncodeToString(h.Sum(nil))
-	if got != expectedHex {
-		return fmt.Errorf("SHA-256 mismatch for %s:\n  got      %s\n  expected %s", path, got, expectedHex)
+	if got != norm {
+		return fmt.Errorf("SHA-256 mismatch for %s:\n  got      %s\n  expected %s", path, got, norm)
 	}
 	return nil
 }
@@ -63,12 +73,30 @@ func IsRemote(path string) bool {
 	return u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "ftp" || u.Scheme == "smb"
 }
 
-// Download returns (localPath, cleanup, err). cleanup deletes the temp file
-// and must be called by the caller even on success.
-func Download(remoteURL string) (string, func(), error) {
+// Download returns (path, cleanup, err). cleanup deletes the temp file
+// and must be called by the caller even on success. On any error, the temp
+// file is removed before returning.
+func Download(ctx context.Context, remoteURL, wantSHA string) (path string, cleanup func(), err error) {
+	var normSHA string
+	if wantSHA != "" {
+		normSHA, err = normalizeSHA(wantSHA)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+
 	u, err := url.Parse(remoteURL)
 	if err != nil {
 		return "", nil, fmt.Errorf("invalid URL: %w", err)
+	}
+
+	userCacheDir, err := os.UserCacheDir()
+	if err != nil {
+		userCacheDir = os.TempDir()
+	}
+	dir := filepath.Join(userCacheDir, "q2boot")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", nil, fmt.Errorf("failed to create cache dir: %w", err)
 	}
 
 	ext := filepath.Ext(u.Path)
@@ -76,39 +104,49 @@ func Download(remoteURL string) (string, func(), error) {
 		ext = ".qcow2"
 	}
 
-	tmpFile, err := os.CreateTemp("", "q2boot-download-*"+ext)
+	tmpFile, err := os.CreateTemp(dir, "q2boot-download-*"+ext)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
 	tmpFile.Close()
 
-	cleanup := func() { os.Remove(tmpPath) }
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	fmt.Printf("Downloading %s to %s...\n", remoteURL, tmpPath)
 
 	switch u.Scheme {
 	case "http", "https":
-		if err := downloadHTTP(remoteURL, tmpPath); err != nil {
-			cleanup()
+		if err = downloadHTTP(ctx, remoteURL, tmpPath, normSHA); err != nil {
 			return "", nil, err
 		}
 	case "ftp", "smb":
-		if err := downloadCurl(remoteURL, tmpPath); err != nil {
-			cleanup()
+		if err = downloadCurl(ctx, remoteURL, tmpPath); err != nil {
 			return "", nil, err
 		}
+		if normSHA != "" {
+			if err = VerifySHA256(tmpPath, normSHA); err != nil {
+				return "", nil, err
+			}
+		}
 	default:
-		cleanup()
 		return "", nil, fmt.Errorf("unsupported protocol: %s", u.Scheme)
 	}
 
 	fmt.Println("Download complete.")
-	return tmpPath, cleanup, nil
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
 }
 
-func downloadHTTP(url, dest string) error {
-	resp, err := httpClient.Get(url)
+func downloadHTTP(ctx context.Context, url, dest, wantSHA string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -124,19 +162,34 @@ func downloadHTTP(url, dest string) error {
 	}
 	defer out.Close()
 
-	pr := &ProgressReader{Reader: resp.Body, Total: resp.ContentLength}
+	pr := newProgressReader(resp.Body, resp.ContentLength)
+
+	var dst io.Writer = out
+	var h hash.Hash
+	if wantSHA != "" {
+		h = sha256.New()
+		dst = io.MultiWriter(out, h)
+	}
 
 	// io.Copy surfaces partial-read errors (incl. unexpected EOF on a dropped
 	// TCP stream) as a non-nil err, so a silent truncation is not possible
 	// here. The post-copy length cross-check guards against a server that
 	// advertises Content-Length but closes the stream cleanly mid-body.
-	_, err = io.Copy(out, pr)
-	fmt.Println()
+	_, err = io.Copy(dst, pr)
+	if pr.tty {
+		fmt.Println()
+	}
 	if err != nil {
 		return err
 	}
-	if pr.Total > 0 && pr.Current != pr.Total {
-		return fmt.Errorf("incomplete download: got %d bytes, expected %d", pr.Current, pr.Total)
+	if pr.total > 0 && pr.current != pr.total {
+		return fmt.Errorf("incomplete download: got %d bytes, expected %d", pr.current, pr.total)
+	}
+	if wantSHA != "" {
+		got := hex.EncodeToString(h.Sum(nil))
+		if got != wantSHA {
+			return fmt.Errorf("SHA-256 mismatch for %s:\n  got      %s\n  expected %s", dest, got, wantSHA)
+		}
 	}
 	return nil
 }
@@ -155,46 +208,54 @@ var IsTTY = func() bool {
 	return st.Mode()&os.ModeCharDevice != 0
 }
 
-type ProgressReader struct {
-	io.Reader
-	Total       int64
-	Current     int64
-	LastPercent int
+type progressReader struct {
+	reader      io.Reader
+	total       int64
+	current     int64
+	lastPercent int
+	tty         bool
 }
 
-func (pr *ProgressReader) Read(p []byte) (int, error) {
-	n, err := pr.Reader.Read(p)
-	pr.Current += int64(n)
-	tty := IsTTY()
+func newProgressReader(r io.Reader, total int64) *progressReader {
+	return &progressReader{
+		reader: r,
+		total:  total,
+		tty:    IsTTY(),
+	}
+}
 
-	if pr.Total > 0 {
-		percent := int(float64(pr.Current) / float64(pr.Total) * 100)
-		if percent > pr.LastPercent {
+func (pr *progressReader) Read(p []byte) (int, error) {
+	n, err := pr.reader.Read(p)
+	pr.current += int64(n)
+
+	if pr.total > 0 {
+		percent := int(float64(pr.current) / float64(pr.total) * 100)
+		if percent > pr.lastPercent {
 			// On TTY: overwrite with \r every percent. On a pipe/file: only
 			// emit at 10% boundaries with a newline so logs stay scannable.
-			if tty {
-				pr.LastPercent = percent
+			if pr.tty {
+				pr.lastPercent = percent
 				fmt.Printf("\rDownloading... %d%%", percent)
-			} else if percent/10 > pr.LastPercent/10 {
-				pr.LastPercent = percent
+			} else if percent/10 > pr.lastPercent/10 {
+				pr.lastPercent = percent
 				fmt.Printf("Downloading... %d%%\n", percent)
 			}
 		}
-	} else if tty {
+	} else if pr.tty {
 		const mb = 1024 * 1024
-		if pr.Current/mb > (pr.Current-int64(n))/mb {
-			fmt.Printf("\rDownloading... %d MB", pr.Current/mb)
+		if pr.current/mb > (pr.current-int64(n))/mb {
+			fmt.Printf("\rDownloading... %d MB", pr.current/mb)
 		}
 	}
 
 	return n, err
 }
 
-func downloadCurl(url, dest string) error {
+func downloadCurl(ctx context.Context, url, dest string) error {
 	if _, err := exec.LookPath("curl"); err != nil {
 		return fmt.Errorf("curl is required for %s downloads but was not found in PATH", url)
 	}
-	cmd := exec.Command("curl", "-L", "-f", "-o", dest, url)
+	cmd := exec.CommandContext(ctx, "curl", "-L", "-f", "-o", dest, url)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()

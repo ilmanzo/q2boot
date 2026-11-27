@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 )
@@ -14,6 +15,7 @@ const (
 	MinPrivilegedPort  = 1024
 	DefaultCPU         = 2
 	DefaultRAMGb       = 2
+	DefaultSSHBind     = "127.0.0.1"
 	DefaultSSHPort     = 2222
 	DefaultMonitorPort = 0
 )
@@ -37,6 +39,7 @@ type VMConfig struct {
 	Arch          string   `json:"arch"`
 	CPU           int      `json:"cpu"`
 	RAMGb         int      `json:"ram_gb"`
+	SSHBind       string   `json:"ssh_bind"`
 	SSHPort       uint16   `json:"ssh_port"`
 	MonitorPort   uint16   `json:"monitor_port"`
 	LogFile       string   `json:"log_file"`
@@ -45,12 +48,15 @@ type VMConfig struct {
 	Confirm       bool     `json:"confirm"`
 	DiskPath      string   `json:"disk_path,omitempty"`
 	ExtraQemuArgs []string `json:"extra_qemu_args,omitempty"`
+	UEFIVars      string   `json:"-"`
+	DryRun        bool     `json:"-"`
 }
 
 func DefaultConfig() *VMConfig {
 	return &VMConfig{
 		CPU:         DefaultCPU,
 		RAMGb:       DefaultRAMGb,
+		SSHBind:     DefaultSSHBind,
 		SSHPort:     DefaultSSHPort,
 		MonitorPort: DefaultMonitorPort,
 		LogFile:     defaultLogFile(),
@@ -64,6 +70,10 @@ func (c *VMConfig) Validate() error {
 
 	if c.RAMGb < MinRAM || c.RAMGb > MaxRAM {
 		return fmt.Errorf("RAM must be between %d and %d GB, got %d", MinRAM, MaxRAM, c.RAMGb)
+	}
+
+	if net.ParseIP(c.SSHBind) == nil {
+		return fmt.Errorf("ssh bind address %q is not a valid IP", c.SSHBind)
 	}
 
 	if c.SSHPort < MinPrivilegedPort {
