@@ -63,7 +63,7 @@ var HasLUKSPartition = func(diskPath string) bool {
 		return false
 	}
 	args := []string{"--ro", "-a", diskPath, "run"}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		if dev := strings.TrimSpace(line); dev != "" {
 			args = append(args, ":", "vfs-type", dev)
 		}

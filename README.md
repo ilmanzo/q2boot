@@ -90,12 +90,14 @@ Other useful shortcuts inside the console:
 |--------|-------|-------------|---------|
 | `--arch` | `-a` | CPU architecture (`x86_64`, `aarch64`, etc.) | autodetected |
 | `--cpu` | `-c` | Number of CPU cores | 2 |
-| `--ram` | `-r` | RAM in GB | 4 |
+| `--ram` | `-r` | RAM in GB | 2 |
 | `--graphical` | `-g` | Enable graphical console | false |
 | `--write-mode` | `-w` | Persist changes to disk (disables snapshot) | false |
 | `--ssh-port` | `-p` | Host port for SSH forwarding | 2222 |
+| `--ssh-bind` | | Host address the SSH forward listens on (IPv4). **Default changed from all interfaces to `127.0.0.1`**; use `0.0.0.0` to expose it to the LAN | 127.0.0.1 |
 | `--monitor-port` | `-m` | Port for the QEMU monitor (telnet) | disabled |
-| `--qemu-extra` | `-e` | Extra arguments to pass to QEMU | |
+| `--qemu-extra` | `-e` | One extra QEMU argument per flag (repeatable; values are not split on commas) | |
+| `--uefi-vars` | | Existing UEFI NVRAM vars file (qcow2 or raw, e.g. `*-uefi-vars.qcow2`) used instead of `<disk>.vars` (aarch64) | |
 | `--log-file` | `-l` | Serial console log file | `q2boot.log` |
 | `--confirm` | | Show command and wait for keypress before starting | false |
 | `--sha256` | | Expected SHA-256 hex digest of the disk image; abort if it does not match | |
@@ -120,6 +122,10 @@ Q2Boot automatically creates a configuration file at `~/.config/q2boot/config.js
   "confirm": false
 }
 ```
+
+Legacy config files (`"monitor_port": "2323"`, `"ram"`) are migrated automatically on the next real launch; the original is kept as `config.json.bak` and nothing is written with `--dry-run`.
+
+Some images (e.g. the SLE openQA qcow2 for x86_64/ppc64le) set `GRUB_TIMEOUT=-1`: GRUB waits for Enter on the serial console, so press Enter once at the boot menu.
 
 Configuration values are applied in this order (highest priority first):
 1. Command-line arguments

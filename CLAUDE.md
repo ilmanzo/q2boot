@@ -23,11 +23,11 @@ Release builds bake `version`/`commit`/`buildTime` via `-ldflags` (see Makefile)
 Entry: `cmd/q2boot/main.go` (cobra). Subcommands: root `runQ2Boot`, `version`, `check` (`check.go`).
 
 Flow in `runQ2BootE`:
-1. `applyChangedFlags` overlays CLI flag values onto the file-loaded `*config.VMConfig`. Precedence: **CLI flag > config file > defaults**. Bool/port detection uses `cmd.Flags().Changed(name)`. There is no viper; merge is explicit code in `main.go`.
+1. `loadConfig()` (no side effects) loads the file; `newRootCmd(cfg, path, state)` registers flags bound DIRECTLY to `cfg` fields with file values as defaults, so precedence **CLI flag > config file > defaults** falls out of pflag. No package-level flag globals. The file is created/migrated (`.bak`) only in `RunE` via `persistConfig`, never on `--dry-run`; it stores the pre-flag snapshot `fileCfg`. `--qemu-extra` is a `StringArray` (a `StringSlice` splits on commas).
 2. If disk path is a remote URL (`http/https/ftp/smb`), `downloader.Download` fetches to a temp file with a `cleanup` func (deferred). Local paths are stat-checked for existence.
 3. `--write-mode` is rejected when the disk is remote (changes would vanish with the temp file).
 4. If `cfg.Arch == ""`, `detector.DetectArchitecture` runs: tries the filename regex first (`-arch`, `_arch`, `@arch` — instant, matches conventional distro image names), then falls back to `virt-cat <disk> /bin/sh | file -` (libguestfs ELF sniff, slow but reliable).
-5. `cfg.Validate()` (pure value ranges) → `vm.CreateVM(arch)` → `Configure(cfg)` → `Validate()` (binary + port + disk-set check) → `Run()`.
+5. `cfg.Validate()` (pure value ranges) → `vm.CreateVM(arch)` → `Configure(cfg)` → `Validate()` (binary + port + disk-set check) → `Run(ctx)`. `main` uses `signal.NotifyContext`; QEMU exit is a `*vm.ExitError`.
 
 ### VM package (`internal/vm`)
 
@@ -58,4 +58,6 @@ That's it. `factory.go` and the version/check commands derive everything they ne
 ## Notes
 
 - `cmd/q2boot/check.go` aliases `os.ReadFile`/`os.Stat`/`os.OpenFile` as package vars for test injection — preserve this when editing.
-- Defaults live in one place: `config.DefaultConfig()` in `internal/config`. `flagCfg` in `main.go` is initialised from it so cobra flag defaults match the documented values.
+- Defaults live in one place: `config.DefaultConfig()` in `internal/config`. Flags take their defaults from the loaded cfg.
+- e2e: `go test -tags=e2e -timeout 40m ./cmd/q2boot` boots real images from `$Q2BOOT_E2E_IMAGES` (default `~/Downloads`; `*<arch>*.qcow2`, root password `$Q2BOOT_E2E_PASSWORD`, default `nots3cr3t`); sends Enter on stdin for GRUB menus with no timeout. Needs `sshpass`.
+- Run tests with `rtk proxy go test` (the rtk filter can hide failures).
